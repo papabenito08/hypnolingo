@@ -1690,6 +1690,7 @@
     <script src="i18n.js"></script>
     <script src="library.js"></script>
     <script src="phrases.js"></script>
+    <script src="voices.js"></script>
     <script>
 
     // Icônes intégrées (aucun fichier de police à télécharger)
@@ -1951,9 +1952,59 @@
         el.hidden = false;
         clearTimeout(el._t); el._t = setTimeout(() => { el.hidden = true; }, 9000);
     }
+    // ---------- Voix enregistrées des langues (un fichier son par langue) ----------
+    const VP = (typeof VOICE_PACKS === 'object' && VOICE_PACKS) ? VOICE_PACKS : {};
+    let vctx = null, vSrc = null, seqId = 0;
+    const packBuf = {};
+    const clipOf = (text, lang) => { const p = VP[baseOf(lang)]; return p && p.clips ? p.clips[text] : null; };
+    function vCtx() {
+        if (!vctx) { const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return null; vctx = new AC(); }
+        if (vctx.state === 'suspended') vctx.resume().catch(() => {});
+        return vctx;
+    }
+    function loadPack(l) {
+        if (!packBuf[l]) {
+            const c = vCtx();
+            packBuf[l] = !c ? Promise.reject(0) : fetch('./' + VP[l].file).then(r => { if (!r.ok) throw 0; return r.arrayBuffer(); })
+                .then(b => new Promise((res, rej) => c.decodeAudioData(b, res, rej)))
+                .catch(e => { delete packBuf[l]; throw e; });
+        }
+        return packBuf[l];
+    }
+    function preloadLesson(ls) { try { const l = baseOf(ls.lang.voice); if (VP[l]) loadPack(l).catch(() => {}); } catch (e) {} }
+    function stopLearn() { seqId++; if (vSrc) { try { vSrc.stop(); } catch (e) {} vSrc = null; } }
+    // Joue une suite de phrases : voix enregistrée si elle existe, sinon voix du téléphone
+    function speakSeq(texts, lang, rate, fromUser, gap) {
+        const id = ++seqId;
+        if (vSrc) { try { vSrc.stop(); } catch (e) {} vSrc = null; }
+        if (synth) synth.cancel();
+        const l = baseOf(lang); let i = 0;
+        const c0 = vCtx();
+        const next = () => {
+            if (id !== seqId || i >= texts.length) return;
+            const text = texts[i++], clip = clipOf(text, lang);
+            const after = () => { if (id === seqId) setTimeout(next, gap || 350); };
+            if (!clip || !c0) { speakTTS(text, lang, rate, fromUser, after); return; }
+            loadPack(l).then(buf => {
+                if (id !== seqId) return;
+                const s = c0.createBufferSource(); s.buffer = buf;
+                s.playbackRate.value = rate && rate < 0.7 ? 0.88 : 1;
+                s.connect(c0.destination);
+                s.onended = () => { if (vSrc === s) vSrc = null; after(); };
+                vSrc = s; s.start(0, clip[0], clip[1]);
+            }).catch(() => speakTTS(text, lang, rate, fromUser, after));
+        };
+        next();
+    }
     function speak(text, lang, rate, fromUser) {
         if (!text) return;
-        if (!synth) { if (fromUser) voiceHelp('voiceFail', lang); return; }
+        if (clipOf(text, lang)) { speakSeq([text], lang, rate, fromUser); return; }
+        stopLearn();
+        speakTTS(text, lang, rate, fromUser);
+    }
+    function speakTTS(text, lang, rate, fromUser, done) {
+        if (!text) return;
+        if (!synth) { if (fromUser) voiceHelp('voiceFail', lang); if (done) done(); return; }
         const u = new SpeechSynthesisUtterance(text);
         const tn = tune(rate);
         u.lang = lang; u.rate = tn.rate; u.pitch = tn.pitch; u.volume = 1;
@@ -1973,7 +2024,7 @@
             }
             if (fromUser) voiceHelp(/language|voice/.test(err) ? 'noVoice' : 'voiceFail', lang);
         };
-        u.onend = () => { const i = keepAlive.indexOf(u); if (i >= 0) keepAlive.splice(i, 1); };
+        u.onend = () => { const i = keepAlive.indexOf(u); if (i >= 0) keepAlive.splice(i, 1); if (done) done(); };
         keepAlive.push(u); if (keepAlive.length > 6) keepAlive.shift();
         const busy = synth.speaking || synth.pending;
         if (busy) synth.cancel();
@@ -2136,7 +2187,7 @@
     $('#btnStart').addEventListener('click', startBreath);
     $('#btnSkipToCards').addEventListener('click', () => { startSound(); startCards(); });
     $('#btnLogo').addEventListener('click', goHome);
-    function goHome() { stopBreath(); stopGuide(); renderHome(); show('scrHome'); }
+    function goHome() { stopBreath(); stopGuide(); stopLearn(); renderHome(); show('scrHome'); }
 
     // ---------- Sujet libre par IA ----------
     let sampleFn = null;
@@ -2231,7 +2282,7 @@ Exactly 10 items. Accurate, common vocabulary, most useful first.`;
     let breathTimer, phaseTimer, breathEnd, breathN = 0;
     const guide = () => $('#voiceGuide').checked;
     function startBreath() {
-        lesson = currentLesson();
+        lesson = currentLesson(); preloadLesson(lesson);
         show('scrBreath'); setStep(1); startSound();
         breathEnd = Date.now() + (+$('#breathLen').value) * 60000;
         breathN = 0; preloadClips();
@@ -2268,7 +2319,7 @@ Exactly 10 items. Accurate, common vocabulary, most useful first.`;
     let deck = [], ci = 0;
     function startCards(list) {
         if (!list) {
-            lesson = currentLesson();
+            lesson = currentLesson(); preloadLesson(lesson);
             if (lesson.level === 3) list = lesson.items.slice(); // un dialogue se lit dans l'ordre
             else {
                 const first = lesson.items.filter(it => missed.includes(it.key));
@@ -2319,9 +2370,11 @@ Exactly 10 items. Accurate, common vocabulary, most useful first.`;
     $('#btnListen').addEventListener('click', () => {
         const w = deck[ci]; listenN++;
         const rate = w.phrase ? (listenN % 2 ? 0.85 : 0.6) : 0.8;
-        speak(w.ex ? w.word + '. ' + w.ex : w.word, lesson.lang.voice, rate, true);
+        if (w.ex) speakSeq([w.word, w.ex], lesson.lang.voice, rate, true); else speak(w.word, lesson.lang.voice, rate, true);
     });
     $('#btnScene').addEventListener('click', () => {
+        if (lesson.items.every(w => clipOf(w.word, lesson.lang.voice))) { speakSeq(lesson.items.map(w => w.word), lesson.lang.voice, 0.85, true, 700); return; }
+        stopLearn();
         if (!synth) { voiceHelp('voiceFail', lesson.lang.voice); return; }
         synth.cancel(); try { synth.resume(); } catch (e) {}
         const v = pickVoice(lesson.lang.voice);
